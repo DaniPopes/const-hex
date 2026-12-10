@@ -384,6 +384,43 @@ macro_rules! benches {
             )*
         }
 
+        mod decode_in_place {
+            use super::*;
+
+            mod const_hex {
+                use super::*;
+
+                $(
+                    #[divan::bench]
+                    fn $name(b: Bencher) {
+                        b.with_inputs(|| $dec.as_bytes().to_vec()).bench_local_refs(|buf| {
+                            ::const_hex::decode_in_place(black_box(buf)).map(drop)
+                        });
+                    }
+                )*
+            }
+        }
+
+        mod encode_in_place {
+            use super::*;
+
+            mod const_hex {
+                use super::*;
+
+                $(
+                    #[divan::bench]
+                    fn $name(b: Bencher) {
+                        b.with_inputs(|| {
+                            let mut buf = $enc.to_vec();
+                            buf.resize($enc.len() * 2, 0);
+                            buf
+                        })
+                        .bench_local_refs(|buf| ::const_hex::encode_in_place(black_box(buf)).map(drop));
+                    }
+                )*
+            }
+        }
+
         mod format {
             use super::*;
 

@@ -265,6 +265,7 @@ const ALL: [u8; 256] = [
 ];
 
 const ALL_LOWER: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
+
 const ALL_UPPER: &str = "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F202122232425262728292A2B2C2D2E2F303132333435363738393A3B3C3D3E3F404142434445464748494A4B4C4D4E4F505152535455565758595A5B5C5D5E5F606162636465666768696A6B6C6D6E6F707172737475767778797A7B7C7D7E7F808182838485868788898A8B8C8D8E8F909192939495969798999A9B9C9D9E9FA0A1A2A3A4A5A6A7A8A9AAABACADAEAFB0B1B2B3B4B5B6B7B8B9BABBBCBDBEBFC0C1C2C3C4C5C6C7C8C9CACBCCCDCECFD0D1D2D3D4D5D6D7D8D9DADBDCDDDEDFE0E1E2E3E4E5E6E7E8E9EAEBECEDEEEFF0F1F2F3F4F5F6F7F8F9FAFBFCFDFEFF";
 
 #[test]
@@ -764,6 +765,75 @@ fn display_lengths() {
             assert_eq!(sink.writes.len(), fail_at, "len={len}");
         }
     }
+}
+
+#[test]
+fn in_place_block_boundaries() {
+    for size in [
+        0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 257, 1000, 4097,
+    ] {
+        let input: Vec<u8> = (0..size).map(|i| (i * 7) as u8).collect();
+        let lower: String = input.iter().map(|b| format!("{b:02x}")).collect();
+
+        let mut buf = input.clone();
+        buf.resize(size * 2, 0xAA);
+        assert_eq!(
+            const_hex::encode_in_place(&mut buf).unwrap(),
+            &*lower,
+            "{size}"
+        );
+        assert_eq!(
+            const_hex::decode_in_place(&mut buf).unwrap(),
+            input,
+            "{size}"
+        );
+
+        let mut buf = input.clone();
+        buf.resize(size * 2, 0xAA);
+        let upper = const_hex::encode_in_place_upper(&mut buf).unwrap();
+        assert_eq!(upper, &*lower.to_uppercase(), "{size}");
+
+        let mut buf = format!("0X{upper}").into_bytes();
+        assert_eq!(
+            const_hex::decode_in_place(&mut buf).unwrap(),
+            input,
+            "{size}"
+        );
+
+        // Report the first invalid character, relative to the stripped input.
+        for pos in [
+            0,
+            size,
+            (size * 2).saturating_sub(1),
+            (size * 2).saturating_sub(2),
+        ] {
+            if pos < size * 2 {
+                let mut buf = format!("0x{lower}").into_bytes();
+                buf[2 + pos] = b'g';
+                if pos + 1 < size * 2 {
+                    buf[3 + pos] = b'h';
+                }
+                assert_eq!(
+                    const_hex::decode_in_place(&mut buf),
+                    Err(const_hex::FromHexError::InvalidHexCharacter { c: 'g', index: pos }),
+                    "{size} {pos}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        const_hex::encode_in_place(&mut [0; 3]),
+        Err(const_hex::FromHexError::InvalidStringLength)
+    );
+    assert_eq!(
+        const_hex::decode_in_place(&mut { *b"0x1" }),
+        Err(const_hex::FromHexError::OddLength)
+    );
+    assert_eq!(
+        const_hex::decode_in_place(&mut { *b"0x0x" }),
+        Err(const_hex::FromHexError::InvalidHexCharacter { c: 'x', index: 1 })
+    );
 }
 
 #[track_caller]
