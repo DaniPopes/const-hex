@@ -244,6 +244,46 @@ pub fn encode_to_str_upper<T: AsRef<[u8]>>(
     encode_to_str_inner::<true>(input.as_ref(), output)
 }
 
+/// Encodes the first half of `buf` in place as a hex string using lowercase
+/// characters, filling all of `buf`. Returns `buf` reinterpreted as `str`.
+///
+/// # Errors
+///
+/// If `buf` has an odd length.
+///
+/// # Examples
+///
+/// ```
+/// let mut bytes = *b"kiwi____";
+/// let s = const_hex::encode_in_place(&mut bytes)?;
+/// assert_eq!(s, "6b697769");
+/// # Ok::<_, const_hex::FromHexError>(())
+/// ```
+#[inline]
+pub fn encode_in_place(buf: &mut [u8]) -> Result<&mut str, FromHexError> {
+    encode_in_place_inner::<false>(buf)
+}
+
+/// Encodes the first half of `buf` in place as a hex string using uppercase
+/// characters, filling all of `buf`. Returns `buf` reinterpreted as `str`.
+///
+/// # Errors
+///
+/// If `buf` has an odd length.
+///
+/// # Examples
+///
+/// ```
+/// let mut bytes = *b"kiwi____";
+/// let s = const_hex::encode_in_place_upper(&mut bytes)?;
+/// assert_eq!(s, "6B697769");
+/// # Ok::<_, const_hex::FromHexError>(())
+/// ```
+#[inline]
+pub fn encode_in_place_upper(buf: &mut [u8]) -> Result<&mut str, FromHexError> {
+    encode_in_place_inner::<true>(buf)
+}
+
 /// Encodes `data` as a hex string using lowercase characters.
 ///
 /// Lowercase characters are used (e.g. `f9b4ca`). The resulting string's
@@ -603,6 +643,63 @@ pub fn decode_to_array<T: AsRef<[u8]>, const N: usize>(input: T) -> Result<[u8; 
     decode_to_array_inner(input.as_ref())
 }
 
+/// Decodes a hex string in place, writing the bytes to the front of `buf`.
+/// Returns the decoded bytes.
+///
+/// Both, upper and lower case characters are valid in the input string and can
+/// even be mixed (e.g. `f9b4ca`, `F9B4CA` and `f9B4Ca` are all valid strings).
+///
+/// Strips the `0x` prefix if present.
+///
+/// On error, the contents of `buf` are unspecified.
+///
+/// # Errors
+///
+/// This function returns an error if the input is not an even number of
+/// characters long or contains invalid hex characters.
+///
+/// # Example
+///
+/// ```
+/// let mut bytes = *b"0x6b697769";
+/// assert_eq!(const_hex::decode_in_place(&mut bytes)?, b"kiwi");
+/// # Ok::<_, const_hex::FromHexError>(())
+/// ```
+#[inline]
+pub fn decode_in_place(buf: &mut [u8]) -> Result<&mut [u8], FromHexError> {
+    if unlikely(buf.len() % 2 != 0) {
+        return Err(FromHexError::OddLength);
+    }
+    let offset = buf.len() - strip_prefix(buf).len();
+    let len = (buf.len() - offset) / 2;
+
+    // Decode the first bytes into a copy, then decode blocks no longer than the
+    // bytes decoded so far, so that each block's input starts after its output ends.
+    let mut start = len.min(IN_PLACE_COPY);
+    let mut tmp = impl_core::uninit_array::<u8, IN_PLACE_COPY>();
+    let tmp = &mut tmp[..start];
+    // SAFETY: `tmp` is half the length of the input, and is initialized on success.
+    unsafe {
+        decode_checked(&buf[offset..offset + 2 * start], tmp)?;
+        buf[..start].copy_from_slice(impl_core::slice_assume_init(tmp));
+    }
+    while start < len {
+        let n = start.min(len - start);
+        let (output, input) = buf.split_at_mut(offset + 2 * start);
+        let output = impl_core::slice_as_uninit_mut(&mut output[start..start + n]);
+        // SAFETY: `output` is half the length of `input`.
+        unsafe { decode_checked(&input[..2 * n], output) }.map_err(|e| match e {
+            FromHexError::InvalidHexCharacter { c, index } => FromHexError::InvalidHexCharacter {
+                c,
+                index: index + 2 * start,
+            },
+            e => e,
+        })?;
+        start += n;
+    }
+    Ok(&mut buf[..len])
+}
+
 /// Encodes `input` into `output`.
 ///
 /// # Safety
@@ -684,6 +781,44 @@ fn encode_to_str_inner<'o, const UPPER: bool>(
     // unicode
     let s = unsafe { core::str::from_utf8_unchecked_mut(output) };
     Ok(s)
+}
+
+/// Input bytes for in-place encoding, and output bytes for in-place decoding,
+/// that go through a stack copy.
+const IN_PLACE_COPY: usize = 128;
+
+fn encode_in_place_inner<const UPPER: bool>(buf: &mut [u8]) -> Result<&mut str, FromHexError> {
+    if unlikely(buf.len() % 2 != 0) {
+        return Err(FromHexError::InvalidStringLength);
+    }
+
+    // Encode the input, `buf[..end]`, from the back in blocks no longer than half
+    // of what is left, so that each block's output starts after its input ends.
+    // Keep blocks a multiple of the widest vector.
+    let mut end = buf.len() / 2;
+    while end >= IN_PLACE_COPY {
+        let start = end - ((end / 2) & !(IN_PLACE_COPY / 2 - 1));
+        let (input, output) = buf.split_at_mut(2 * start);
+        // SAFETY: `output` is twice the length of `input`.
+        unsafe {
+            encode_uninit::<UPPER>(
+                &input[start..end],
+                impl_core::slice_as_uninit_mut(&mut output[..2 * (end - start)]),
+            )
+        };
+        end = start;
+    }
+    // Encode the rest into a copy. Reading back the copy is faster than SIMD loads
+    // of a copy of the input, which would wait on the copy's narrower stores.
+    let mut tmp = impl_core::uninit_array::<u8, { 2 * IN_PLACE_COPY }>();
+    let tmp = &mut tmp[..2 * end];
+    // SAFETY: `tmp` is twice the length of the input, and `encode` initializes it.
+    unsafe {
+        encode_uninit::<UPPER>(&buf[..end], tmp);
+        buf[..2 * end].copy_from_slice(impl_core::slice_assume_init(tmp));
+    }
+    // SAFETY: `buf` is fully overwritten with ASCII characters.
+    Ok(unsafe { core::str::from_utf8_unchecked_mut(buf) })
 }
 
 fn decode_to_slice_inner(input: &[u8], output: &mut [MaybeUninit<u8>]) -> Result<(), FromHexError> {
@@ -824,16 +959,28 @@ pub mod fuzzing {
         prop_assert_eq!(&encoded, &expected);
 
         let decoded = crate::decode(&encoded).unwrap();
-        prop_assert_eq!(decoded, input);
+        prop_assert_eq!(&decoded, input);
+
+        let mut buf = input.to_vec();
+        buf.resize(input.len() * 2, 0);
+        prop_assert_eq!(crate::encode_in_place(&mut buf).unwrap(), &*encoded);
+        prop_assert_eq!(&*crate::decode_in_place(&mut buf).unwrap(), input);
 
         Ok(())
     }
 
     pub fn decode(input: &[u8]) -> TestCaseResult {
-        if let Ok(decoded) = crate::decode(input) {
+        let decoded = crate::decode(input);
+        if let Ok(decoded) = &decoded {
             let input_len = strip_prefix(input).len() / 2;
             prop_assert_eq!(decoded.len(), input_len);
         }
+
+        let mut buf = input.to_vec();
+        prop_assert_eq!(
+            crate::decode_in_place(&mut buf).map(|b| b.to_vec()),
+            decoded
+        );
 
         Ok(())
     }

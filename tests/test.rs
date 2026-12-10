@@ -766,6 +766,75 @@ fn display_lengths() {
     }
 }
 
+#[test]
+fn in_place_block_boundaries() {
+    for size in [
+        0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 257, 1000, 4097,
+    ] {
+        let input: Vec<u8> = (0..size).map(|i| (i * 7) as u8).collect();
+        let lower: String = input.iter().map(|b| format!("{b:02x}")).collect();
+
+        let mut buf = input.clone();
+        buf.resize(size * 2, 0xAA);
+        assert_eq!(
+            const_hex::encode_in_place(&mut buf).unwrap(),
+            &*lower,
+            "{size}"
+        );
+        assert_eq!(
+            const_hex::decode_in_place(&mut buf).unwrap(),
+            input,
+            "{size}"
+        );
+
+        let mut buf = input.clone();
+        buf.resize(size * 2, 0xAA);
+        let upper = const_hex::encode_in_place_upper(&mut buf).unwrap();
+        assert_eq!(upper, &*lower.to_uppercase(), "{size}");
+
+        let mut buf = format!("0X{upper}").into_bytes();
+        assert_eq!(
+            const_hex::decode_in_place(&mut buf).unwrap(),
+            input,
+            "{size}"
+        );
+
+        // Report the first invalid character, relative to the stripped input.
+        for pos in [
+            0,
+            size,
+            (size * 2).saturating_sub(1),
+            (size * 2).saturating_sub(2),
+        ] {
+            if pos < size * 2 {
+                let mut buf = format!("0x{lower}").into_bytes();
+                buf[2 + pos] = b'g';
+                if pos + 1 < size * 2 {
+                    buf[3 + pos] = b'h';
+                }
+                assert_eq!(
+                    const_hex::decode_in_place(&mut buf),
+                    Err(const_hex::FromHexError::InvalidHexCharacter { c: 'g', index: pos }),
+                    "{size} {pos}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        const_hex::encode_in_place(&mut [0; 3]),
+        Err(const_hex::FromHexError::InvalidStringLength)
+    );
+    assert_eq!(
+        const_hex::decode_in_place(&mut { *b"0x1" }),
+        Err(const_hex::FromHexError::OddLength)
+    );
+    assert_eq!(
+        const_hex::decode_in_place(&mut { *b"0x0x" }),
+        Err(const_hex::FromHexError::InvalidHexCharacter { c: 'x', index: 1 })
+    );
+}
+
 #[track_caller]
 fn assert_lower(s: &str) {
     let expected = (0..=u8::MAX)
